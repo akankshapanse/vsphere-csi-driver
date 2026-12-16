@@ -73,10 +73,6 @@ var (
 	backOffDuration         map[types.NamespacedName]time.Duration
 	backOffDurationMapMutex = sync.Mutex{}
 	isCSIBackupAPIEnabled   bool
-	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
-	// capability, read once when the controller is added. If the capability is enabled later, the
-	// container is restarted and the value is read again.
-	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
 const (
@@ -154,10 +150,6 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	// If the capability gets enabled at a later point, then container
 	// will be restarted and this value will be reinitialized.
 	isCSIBackupAPIEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSI_Backup_API)
-	isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
-		common.SupportsAttachedDiskSnapshotProtection)
-	log.Infof("Capability %s is enabled: %t", common.SupportsAttachedDiskSnapshotProtection,
-		isAttachedDiskSnapshotProtectionEnabled)
 
 	var cbtClient client.Client
 	if isCSIBackupAPIEnabled {
@@ -881,25 +873,16 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		return unresolvedErr
 	}
 
-	// With attached-disk snapshot protection on, each PVC records that this VM uses it before its
-	// disk is attached, so that an attached disk always has its VM's used-by annotation, even if CSI
-	// stops right after the attach. A PVC whose annotation cannot be written is left out of the attach
-	// and marked AttachFailed. The annotation is not removed if the attach then fails: the attach may
-	// have partly applied, so the detach and stale-entry paths remove it once the volume leaves the
-	// spec. With protection off, the annotation is written after a successful attach, together with
-	// the finalizer.
-	usedByBeforeAttach := isSnapshotProtectionOn(ctx)
-	var annotationErr error
-	if usedByBeforeAttach {
-		batchAttachRequest, annotationErr = r.annotatePvcsBeforeAttach(ctx, k8sClient, instance,
-			batchAttachRequest, volumeIdsInAttachList)
-		if len(batchAttachRequest) == 0 {
-			log.Infof("No volumes left to attach to VM %q", instance.Spec.InstanceUUID)
-			return errors.Join(annotationErr, unresolvedErr)
-		}
-	} else {
-		log.Infof("Attached-disk snapshot protection is off. The used-by annotation of the PVCs is "+
-			"written after their disks are attached to VM %q", instance.Spec.InstanceUUID)
+	// Each PVC records that this VM uses it before its disk is attached, so that an attached disk
+	// always has its VM's used-by annotation, even if CSI stops right after the attach. A PVC whose
+	// annotation cannot be written is left out of the attach and marked AttachFailed. The annotation
+	// is not removed if the attach then fails: the attach may have partly applied, so the detach and
+	// stale-entry paths remove it once the volume leaves the spec.
+	batchAttachRequest, annotationErr := r.annotatePvcsBeforeAttach(ctx, k8sClient, instance,
+		batchAttachRequest, volumeIdsInAttachList)
+	if len(batchAttachRequest) == 0 {
+		log.Infof("No volumes left to attach to VM %q", instance.Spec.InstanceUUID)
+		return errors.Join(annotationErr, unresolvedErr)
 	}
 
 	// Manage CBT for each volume before batch attach.
@@ -976,16 +959,8 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 			}
 			// If attach was successful, add finalizer to the PVC.
 			if attachRes.attachErr == nil {
-				addFinalizer := func() error {
-					return addPvcFinalizer(ctx, r.client, k8sClient, pvcName, instance.Namespace,
-						instance.Spec.InstanceUUID)
-				}
-				if usedByBeforeAttach {
-					addFinalizer = func() error {
-						return addPvcFinalizerAfterAttach(ctx, r.client, k8sClient, pvcName, instance.Namespace)
-					}
-				}
-				if pvcErr := addFinalizer(); pvcErr != nil {
+				if pvcErr := addPvcFinalizer(ctx, r.client, k8sClient, pvcName,
+					instance.Namespace); pvcErr != nil {
 					log.Errorf("failed to add finalizer %s on PVC %s", cnsoperatortypes.CNSPvcFinalizer, pvcName)
 					attachRes.finalizerErr = pvcErr
 				}
@@ -1014,21 +989,12 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 			v1alpha1.ConditionAttached, reason)
 	}
 
-	if usedByBeforeAttach {
-		noResultErr := markVolumesWithoutAttachResult(ctx, instance, batchAttachRequest, gotResult,
-			volumeIdsInAttachList, pvcsInAttachList, attachErr)
-		if attachErr == nil {
-			attachErr = noResultErr
-		}
+	noResultErr := markVolumesWithoutAttachResult(ctx, instance, batchAttachRequest, gotResult,
+		volumeIdsInAttachList, pvcsInAttachList, attachErr)
+	if attachErr == nil {
+		attachErr = noResultErr
 	}
 	return errors.Join(attachErr, annotationErr, unresolvedErr)
-}
-
-// isSnapshotProtectionOn reports whether attached-disk snapshot protection is on. It needs batch
-// attach, so it counts as on only when the shared disk FSS is on too.
-func isSnapshotProtectionOn(ctx context.Context) bool {
-	return isAttachedDiskSnapshotProtectionEnabled &&
-		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SharedDiskFss)
 }
 
 // annotatePvcsBeforeAttach writes this VM's used-by annotation on the PVC of each volume in

@@ -580,11 +580,16 @@ func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
 
 		vm := &cnsvsphere.VirtualMachine{}
 		clientset := getClientSetWithPvc()
+		// The used-by annotation is written on the PVC before the attach, so the PVC must exist.
+		_, err := clientset.CoreV1().PersistentVolumeClaims(testNamespace).Create(context.TODO(),
+			&v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "fail-attach-pvc-3",
+				Namespace: testNamespace}}, metav1.CreateOptions{})
+		require.NoError(t, err)
 
 		mockVolumeManager := &unittestcommon.MockVolumeManager{}
 		r.volumeManager = mockVolumeManager
 
-		err := r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(),
+		err = r.reconcileInstanceWithoutDeletionTimestamp(context.TODO(),
 			clientset,
 			&testCnsNodeVMBatchAttachment, detachPVCs(volumesToDetach), volumesToAttach, nil, vm)
 		if err == nil {
@@ -593,80 +598,6 @@ func TestReconcileWithoutDeletionTimestampWhenAttachFails(t *testing.T) {
 		expectedErrorMsg := fmt.Errorf("failed to attach volume")
 		assert.EqualError(t, expectedErrorMsg, err.Error())
 	})
-}
-
-func TestAddPvcAnnotation(t *testing.T) {
-	ctx := context.TODO()
-	vmUUID := "test-vm-uuid"
-	expectedKey := cnsoperatortypes.UsedByVMAnnotationPrefix + vmUUID
-
-	tests := []struct {
-		name               string
-		initialAnnotations map[string]string
-		expectError        bool
-	}{
-		{
-			name:               "PVC with no annotations",
-			initialAnnotations: nil,
-			expectError:        false,
-		},
-		{
-			name:               "PVC with existing annotations",
-			initialAnnotations: map[string]string{"existing": "value"},
-			expectError:        false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			client := k8sFake.NewClientset()
-
-			// Create PVC in fake cluster
-			pvc := &v1.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:        "test-pvc",
-					Namespace:   "default",
-					Annotations: tt.initialAnnotations,
-				},
-			}
-
-			_, err := client.CoreV1().PersistentVolumeClaims("default").Create(ctx, pvc, metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("failed to create pvc in fake client: %v", err)
-			}
-
-			// Get PVC from fake client
-			pvcFromClient, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get pvc: %v", err)
-			}
-
-			err = addPvcAnnotation(ctx, client, vmUUID, pvcFromClient)
-
-			if tt.expectError {
-				if err == nil {
-					t.Fatalf("expected error, got nil")
-				}
-				return
-			} else if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			// Verify annotation is added
-			updatedPVC, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("failed to get updated pvc: %v", err)
-			}
-
-			val, ok := updatedPVC.Annotations[expectedKey]
-			if !ok {
-				t.Errorf("expected annotation %s not found", expectedKey)
-			}
-			if val != "" {
-				t.Errorf("expected annotation value '', got '%s'", val)
-			}
-		})
-	}
 }
 
 func TestRemovePvcAnnotation(t *testing.T) {
@@ -2762,10 +2693,12 @@ func (m *sharedDiskBatchVolumeManager) ClearVolumeControlFlags(ctx context.Conte
 
 func (m *sharedDiskBatchVolumeManager) BatchAttachVolumes(ctx context.Context,
 	vm *cnsvsphere.VirtualMachine, requests []volumes.BatchAttachRequest) ([]volumes.BatchAttachResult, string, error) {
+	results := make([]volumes.BatchAttachResult, 0, len(requests))
 	for _, request := range requests {
 		m.attachedIDs = append(m.attachedIDs, request.VolumeID)
+		results = append(results, volumes.BatchAttachResult{VolumeID: request.VolumeID})
 	}
-	return nil, "", nil
+	return results, "", nil
 }
 
 func TestProcessBatchAttachSkipsCBTForSharedDisks(t *testing.T) {
@@ -2799,8 +2732,10 @@ func TestProcessBatchAttachSkipsCBTForSharedDisks(t *testing.T) {
 					claim.SharingMode = sharingModes[i]
 					volumeID := fmt.Sprintf("vol-%d", i)
 					toAttach[claim.ClaimName] = volumeID
+					// The finalizer is already present, so the step after the attach does not patch.
 					pvcs = append(pvcs, &v1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 						Name: claim.ClaimName, Namespace: instance.Namespace,
+						Finalizers: []string{cnsoperatortypes.CNSPvcFinalizer},
 					}})
 					expectedAttachIDs = append(expectedAttachIDs, volumeID)
 					if sharingModes[i] != v1alpha1.SharingMultiWriter {
@@ -2821,7 +2756,12 @@ func TestProcessBatchAttachSkipsCBTForSharedDisks(t *testing.T) {
 					cbtClient: newBatchCBTTestClient(t,
 						batchCBTConfigObject("default", instance.Namespace, &state)),
 				}
-				require.NoError(t, r.processBatchAttach(ctx, k8sFake.NewSimpleClientset(), nil, &instance, toAttach))
+				var pvcObjects []runtime.Object
+				for _, pvc := range pvcs {
+					pvcObjects = append(pvcObjects, pvc)
+				}
+				require.NoError(t, r.processBatchAttach(ctx, k8sFake.NewSimpleClientset(pvcObjects...), nil,
+					&instance, toAttach))
 				assert.ElementsMatch(t, expectedAttachIDs, manager.attachedIDs)
 				if state == cbtconfigv1alpha1.CBTStateActive {
 					assert.ElementsMatch(t, expectedCBTIDs, manager.enabledIDs)
@@ -5785,7 +5725,7 @@ func TestPvcAnnotationPatchDoesNotRestoreRemovedKeys(t *testing.T) {
 
 	t.Run("add", func(t *testing.T) {
 		client := k8sFake.NewClientset(server.DeepCopy())
-		assert.NoError(t, addPvcAnnotation(ctx, client, vmUUID, cached))
+		assert.NoError(t, addUsedByAnnotationBeforeAttach(ctx, client, cached.Name, cached.Namespace, vmUUID))
 		got, err := client.CoreV1().PersistentVolumeClaims("default").Get(ctx, "test-pvc", metav1.GetOptions{})
 		assert.NoError(t, err)
 		assert.NotContains(t, got.Annotations, staleKey)

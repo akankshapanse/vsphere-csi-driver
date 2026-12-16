@@ -39,8 +39,6 @@ import (
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/unittestcommon"
-	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common"
-	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/csi/service/common/commonco"
 	k8s "sigs.k8s.io/vsphere-csi-driver/v3/pkg/kubernetes"
 	cnsoperatortypes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/syncer/cnsoperator/types"
 )
@@ -96,41 +94,11 @@ func (m *usedByCheckingVolumeManager) BatchAttachVolumes(ctx context.Context, vm
 	return results, "", nil
 }
 
-// fssTestOrchestrator is a pvcLookupOrchestrator with the given FSS and capabilities on.
-type fssTestOrchestrator struct {
-	*pvcLookupOrchestrator
-	enabled map[string]bool
-}
-
-func (o *fssTestOrchestrator) IsFSSEnabled(ctx context.Context, featureName string) bool {
-	return o.enabled[featureName]
-}
-
-// setSnapshotProtection sets the attached-disk snapshot protection capability as read at startup, and
-// the shared disk FSS, for the duration of the test.
-func setSnapshotProtection(t *testing.T, o *pvcLookupOrchestrator, capabilityOn, sharedDiskOn bool) {
-	t.Helper()
-	original := isAttachedDiskSnapshotProtectionEnabled
-	t.Cleanup(func() { isAttachedDiskSnapshotProtectionEnabled = original })
-	isAttachedDiskSnapshotProtectionEnabled = capabilityOn
-	commonco.ContainerOrchestratorUtility = &fssTestOrchestrator{pvcLookupOrchestrator: o,
-		enabled: map[string]bool{common.SharedDiskFss: sharedDiskOn}}
-}
-
 // newUsedByTestSetup returns an instance with disk-1/pvc-1 (vol-1) and disk-2/pvc-2 (vol-2) in spec and
 // no status, a reconciler whose volume manager checks the used-by annotation at attach time, and a
-// clientset holding pvcs. Attached-disk snapshot protection is on.
+// clientset holding pvcs.
 func newUsedByTestSetup(t *testing.T, pvcs ...*v1.PersistentVolumeClaim) (*v1alpha1.CnsNodeVMBatchAttachment,
 	*Reconciler, *usedByCheckingVolumeManager, *k8sFake.Clientset) {
-	t.Helper()
-	return newUsedByTestSetupWithProtection(t, true, pvcs...)
-}
-
-// newUsedByTestSetupWithProtection is newUsedByTestSetup with attached-disk snapshot protection on or
-// off.
-func newUsedByTestSetupWithProtection(t *testing.T, protectionOn bool,
-	pvcs ...*v1.PersistentVolumeClaim) (*v1alpha1.CnsNodeVMBatchAttachment, *Reconciler,
-	*usedByCheckingVolumeManager, *k8sFake.Clientset) {
 	t.Helper()
 	instance := setupTestCnsNodeVMBatchAttachment()
 	instance.Spec.Volumes = []v1alpha1.VolumeSpec{batchVolumeSpec("disk-1", "pvc-1", 1),
@@ -150,9 +118,7 @@ func newUsedByTestSetupWithProtection(t *testing.T, protectionOn bool,
 		pvc.ResourceVersion = patchCopy.ResourceVersion
 		objects = append(objects, pvc)
 	}
-	orchestrator := &pvcLookupOrchestrator{pvcs: cached}
-	usePvcLookupOrchestrator(t, orchestrator)
-	setSnapshotProtection(t, orchestrator, protectionOn, true)
+	usePvcLookupOrchestrator(t, &pvcLookupOrchestrator{pvcs: cached})
 	clientset := k8sFake.NewClientset(objects...)
 
 	volumeManager := &usedByCheckingVolumeManager{
@@ -377,57 +343,4 @@ func TestStaleEntryOfVolumeWithoutResultRemovesUsedBy(t *testing.T) {
 	assert.Empty(t, failedPVCs)
 	assert.NotContains(t, getTestPVC(t, clientset, "pvc-2").Annotations, testUsedByKey)
 	assert.Nil(t, findVolumeStatus(instance, "disk-2"), "the stale entry is removed")
-}
-
-func TestIsSnapshotProtectionOn(t *testing.T) {
-	for _, tt := range []struct {
-		capabilityOn, sharedDiskOn, expected bool
-	}{
-		{true, true, true},
-		{true, false, false},
-		{false, true, false},
-		{false, false, false},
-	} {
-		orchestrator := &pvcLookupOrchestrator{}
-		usePvcLookupOrchestrator(t, orchestrator)
-		setSnapshotProtection(t, orchestrator, tt.capabilityOn, tt.sharedDiskOn)
-		assert.Equal(t, tt.expected, isSnapshotProtectionOn(context.TODO()),
-			"capability %t, shared disk FSS %t", tt.capabilityOn, tt.sharedDiskOn)
-	}
-}
-
-// TestProcessBatchAttachWithProtectionOffWritesUsedByAfterAttach shows that with attached-disk snapshot
-// protection off, the used-by annotation is written after the attach, as before.
-func TestProcessBatchAttachWithProtectionOffWritesUsedByAfterAttach(t *testing.T) {
-	pvc1 := batchTestPVC("pvc-1", false)
-	instance, r, volumeManager, clientset := newUsedByTestSetupWithProtection(t, false, pvc1,
-		batchTestPVC("pvc-2", false, cnsoperatortypes.CNSPvcFinalizer))
-	instance.Spec.Volumes = instance.Spec.Volumes[:1]
-
-	require.NoError(t, r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
-		map[string]string{"pvc-1": "vol-1"}))
-	assert.Equal(t, map[string]string{"vol-1": "<missing>"}, volumeManager.usedByAtAttach,
-		"the annotation is not written before the attach")
-	assert.Equal(t, "", getTestPVC(t, clientset, "pvc-1").Annotations[testUsedByKey])
-	assert.Contains(t, getTestPVC(t, clientset, "pvc-1").Annotations, testUsedByKey,
-		"the annotation is written after the attach")
-	got := &v1.PersistentVolumeClaim{}
-	require.NoError(t, r.client.Get(context.TODO(), crclient.ObjectKey{Namespace: testNamespace, Name: "pvc-1"}, got))
-	assert.True(t, controllerutil.ContainsFinalizer(got, cnsoperatortypes.CNSPvcFinalizer))
-}
-
-// TestProcessBatchAttachWithProtectionOffWritesNoEntryWithoutResult shows that with attached-disk
-// snapshot protection off, a volume with no attach result gets no status entry, as before.
-func TestProcessBatchAttachWithProtectionOffWritesNoEntryWithoutResult(t *testing.T) {
-	instance, r, volumeManager, clientset := newUsedByTestSetupWithProtection(t, false,
-		batchTestPVC("pvc-1", false), batchTestPVC("pvc-2", false))
-	volumeManager.batchErr = errors.New("timed out waiting for the CNS task")
-
-	err := r.processBatchAttach(context.TODO(), clientset, testVM(), instance,
-		map[string]string{"pvc-1": "vol-1", "pvc-2": "vol-2"})
-	require.Error(t, err)
-	assert.Nil(t, findVolumeStatus(instance, "disk-1"))
-	assert.Nil(t, findVolumeStatus(instance, "disk-2"))
-	assert.NotContains(t, getTestPVC(t, clientset, "pvc-1").Annotations, testUsedByKey)
-	assert.NotContains(t, getTestPVC(t, clientset, "pvc-2").Annotations, testUsedByKey)
 }

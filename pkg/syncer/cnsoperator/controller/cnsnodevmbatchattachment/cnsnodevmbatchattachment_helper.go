@@ -1514,18 +1514,6 @@ func getVolumesToDetach(ctx context.Context, client client.Client,
 		cnsOperatorClient, attachedFcdList, unmappedVolumeIDs, volumeIdsInSpec, volumeNamesInSpec, unresolvedSpecPVCs)
 }
 
-// addPvcAnnotation adds the vmInstanceUUID as an annotation to the given PVC.
-// Only this key is patched, so annotations removed by other writers are not restored.
-func addPvcAnnotation(ctx context.Context, k8sClient kubernetes.Interface,
-	vmInstanceUUID string, pvc *v1.PersistentVolumeClaim) error {
-	log := logger.GetLogger(ctx)
-
-	key := cnsoperatortypes.UsedByVMAnnotationPrefix + vmInstanceUUID
-	log.Infof("Adding annotation %s on PVC %s/%s", key, pvc.Namespace, pvc.Name)
-	return k8s.PatchPVCAnnotations(ctx, k8sClient, pvc.Namespace, pvc.Name,
-		k8s.PVCAnnotationPatch{Set: map[string]string{key: ""}})
-}
-
 // removePvcAnnotation removes the given vmInstanceUUID from PVC annotations.
 // The patch is sent even when the possibly stale PVC copy shows no such key,
 // because removing a missing key is a no-op and the copy may be out of date.
@@ -1612,59 +1600,11 @@ func addUsedByAnnotationBeforeAttach(ctx context.Context, k8sClient kubernetes.I
 	return nil
 }
 
-// addPvcFinalizer adds the given VM as an annotation for the given PVC and
-// adds CNS finalizer to the PVC.
+// addPvcFinalizer adds the CNS PVC protection finalizer to the PVC after its disk was attached. The
+// VM's used-by annotation is not written here: it was written before the attach (see
+// addUsedByAnnotationBeforeAttach), and writing it again could overwrite its value. The PVC is read
+// from the API server, because the informer cache may be out of date.
 func addPvcFinalizer(ctx context.Context, client client.Client,
-	k8sClient kubernetes.Interface,
-	pvcName string, namespace string, vmInstanceUUID string) error {
-	log := logger.GetLogger(ctx)
-
-	// Acquire lock on PVC
-	defer pvclock.LockPVC(ctx, namespace, pvcName)()
-
-	// Get PVC object from informer cache
-	pvc, err := commonco.ContainerOrchestratorUtility.GetPvcObjectByName(ctx, pvcName, namespace)
-	if err != nil {
-		log.Errorf("failed to get PVC object for PVC %s. Err: %s", pvcName, err)
-		return err
-	}
-
-	// Add annotation indicating that the PVC is being used by this VM.
-	err = addPvcAnnotation(ctx, k8sClient, vmInstanceUUID, pvc)
-	if err != nil {
-		log.Errorf("failed to add annotation %s to PVC %s in namespace %s for VM %s", cnsoperatortypes.CNSPvcFinalizer,
-			pvcName, namespace, vmInstanceUUID)
-		return err
-	}
-	log.Infof("Successfully added annotation on PVC %s for VM %s", pvcName, vmInstanceUUID)
-
-	// Obtain the latest PVC again with updated annotations.
-	// Cannot rely on informer cache as it may not be updated.
-	pvc, err = k8sClient.CoreV1().PersistentVolumeClaims(pvc.Namespace).Get(ctx, pvcName, metav1.GetOptions{})
-	if err != nil {
-		log.Errorf("failed to get updated PVC %s in namespace %s", pvcName, namespace)
-		return err
-
-	}
-
-	// If finalizer already exists, there is nothing to be done.
-	if controllerutil.ContainsFinalizer(pvc, cnsoperatortypes.CNSPvcFinalizer) {
-		// Finalizer already present on PVC
-		log.Infof("Finalizer %s not present on PVC %s", cnsoperatortypes.CNSPvcFinalizer, pvcName)
-		return nil
-	}
-
-	return k8s.PatchFinalizers(ctx, client, pvc,
-		append(pvc.Finalizers, cnsoperatortypes.CNSPvcFinalizer))
-
-}
-
-// addPvcFinalizerAfterAttach adds the CNS PVC protection finalizer to the PVC after its disk was
-// attached, when the VM's used-by annotation was already written before the attach (see
-// addUsedByAnnotationBeforeAttach). Unlike addPvcFinalizer, it does not write the annotation, so a
-// value already on the PVC is not overwritten. The PVC is read from the API server, because the
-// informer cache may be out of date.
-func addPvcFinalizerAfterAttach(ctx context.Context, client client.Client,
 	k8sClient kubernetes.Interface, pvcName string, namespace string) error {
 	log := logger.GetLogger(ctx)
 
