@@ -73,6 +73,10 @@ var (
 	backOffDuration         map[types.NamespacedName]time.Duration
 	backOffDurationMapMutex = sync.Mutex{}
 	isCSIBackupAPIEnabled   bool
+	// isAttachedDiskSnapshotProtectionEnabled is the supports_attached_disk_snapshot_protection
+	// capability, read once when the controller is added. If the capability is enabled later, the
+	// container is restarted and the value is read again.
+	isAttachedDiskSnapshotProtectionEnabled bool
 )
 
 const (
@@ -150,6 +154,10 @@ func Add(mgr manager.Manager, clusterFlavor cnstypes.CnsClusterFlavor,
 	// If the capability gets enabled at a later point, then container
 	// will be restarted and this value will be reinitialized.
 	isCSIBackupAPIEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.CSI_Backup_API)
+	isAttachedDiskSnapshotProtectionEnabled = commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx,
+		common.SupportsAttachedDiskSnapshotProtection)
+	log.Infof("Capability %s is enabled: %t", common.SupportsAttachedDiskSnapshotProtection,
+		isAttachedDiskSnapshotProtectionEnabled)
 
 	var cbtClient client.Client
 	if isCSIBackupAPIEnabled {
@@ -873,6 +881,27 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		return unresolvedErr
 	}
 
+	// With attached-disk snapshot protection on, each PVC records that this VM uses it before its
+	// disk is attached, so that an attached disk always has its VM's used-by annotation, even if CSI
+	// stops right after the attach. A PVC whose annotation cannot be written is left out of the attach
+	// and marked AttachFailed. The annotation is not removed if the attach then fails: the attach may
+	// have partly applied, so the detach and stale-entry paths remove it once the volume leaves the
+	// spec. With protection off, the annotation is written after a successful attach, together with
+	// the finalizer.
+	usedByBeforeAttach := isSnapshotProtectionOn(ctx)
+	var annotationErr error
+	if usedByBeforeAttach {
+		batchAttachRequest, annotationErr = r.annotatePvcsBeforeAttach(ctx, k8sClient, instance,
+			batchAttachRequest, volumeIdsInAttachList)
+		if len(batchAttachRequest) == 0 {
+			log.Infof("No volumes left to attach to VM %q", instance.Spec.InstanceUUID)
+			return errors.Join(annotationErr, unresolvedErr)
+		}
+	} else {
+		log.Infof("Attached-disk snapshot protection is off. The used-by annotation of the PVCs is "+
+			"written after their disks are attached to VM %q", instance.Spec.InstanceUUID)
+	}
+
 	// Manage CBT for each volume before batch attach.
 	batchVolumeIDs := make([]string, 0, len(batchAttachRequest))
 	for _, req := range batchAttachRequest {
@@ -913,6 +942,8 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 	results := make(chan attachStatusResult, len(batchAttachResult))
 	sem := make(chan struct{}, maxConcurrentPVCFinalizers)
 	var wg sync.WaitGroup
+	// gotResult holds the canonical volumeIDs that CNS returned a result for.
+	gotResult := make(map[string]bool, len(batchAttachResult))
 
 	for _, result := range batchAttachResult {
 		// volumeIdsInAttachList is keyed canonically; CNS may return the ID in the spelling it was sent.
@@ -921,6 +952,7 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 			log.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
 			return fmt.Errorf("failed to get pvcName for volumeID %s", result.VolumeID)
 		}
+		gotResult[common.CanonicalVolumeID(result.VolumeID)] = true
 		volumeName, ok := pvcsInAttachList[pvcName]
 		if !ok {
 			log.Errorf("failed to get volumeName for pvc %s", pvcName)
@@ -944,8 +976,16 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 			}
 			// If attach was successful, add finalizer to the PVC.
 			if attachRes.attachErr == nil {
-				if pvcErr := addPvcFinalizer(ctx, r.client, k8sClient, pvcName, instance.Namespace,
-					instance.Spec.InstanceUUID); pvcErr != nil {
+				addFinalizer := func() error {
+					return addPvcFinalizer(ctx, r.client, k8sClient, pvcName, instance.Namespace,
+						instance.Spec.InstanceUUID)
+				}
+				if usedByBeforeAttach {
+					addFinalizer = func() error {
+						return addPvcFinalizerAfterAttach(ctx, r.client, k8sClient, pvcName, instance.Namespace)
+					}
+				}
+				if pvcErr := addFinalizer(); pvcErr != nil {
 					log.Errorf("failed to add finalizer %s on PVC %s", cnsoperatortypes.CNSPvcFinalizer, pvcName)
 					attachRes.finalizerErr = pvcErr
 				}
@@ -973,7 +1013,128 @@ func (r *Reconciler) processBatchAttach(ctx context.Context, k8sClient kubernete
 		updateInstanceVolumeStatus(ctx, instance, res.volumeName, res.pvcName, res.volumeID, res.diskUUID, statusErr,
 			v1alpha1.ConditionAttached, reason)
 	}
-	return errors.Join(attachErr, unresolvedErr)
+
+	if usedByBeforeAttach {
+		noResultErr := markVolumesWithoutAttachResult(ctx, instance, batchAttachRequest, gotResult,
+			volumeIdsInAttachList, pvcsInAttachList, attachErr)
+		if attachErr == nil {
+			attachErr = noResultErr
+		}
+	}
+	return errors.Join(attachErr, annotationErr, unresolvedErr)
+}
+
+// isSnapshotProtectionOn reports whether attached-disk snapshot protection is on. It needs batch
+// attach, so it counts as on only when the shared disk FSS is on too.
+func isSnapshotProtectionOn(ctx context.Context) bool {
+	return isAttachedDiskSnapshotProtectionEnabled &&
+		commonco.ContainerOrchestratorUtility.IsFSSEnabled(ctx, common.SharedDiskFss)
+}
+
+// annotatePvcsBeforeAttach writes this VM's used-by annotation on the PVC of each volume in
+// batchAttachRequest and returns the requests whose annotation was written. A volume whose annotation
+// could not be written is marked AttachFailed and left out, and its error is joined into the returned
+// error.
+func (r *Reconciler) annotatePvcsBeforeAttach(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, batchAttachRequest []volumes.BatchAttachRequest,
+	volumeIDToPVC map[string]string) ([]volumes.BatchAttachRequest, error) {
+	log := logger.GetLogger(ctx)
+
+	annotationErrs := r.addUsedByAnnotationsBeforeAttach(ctx, k8sClient, instance, batchAttachRequest,
+		volumeIDToPVC)
+	var annotationErr error
+	annotated := make([]volumes.BatchAttachRequest, 0, len(batchAttachRequest))
+	for _, req := range batchAttachRequest {
+		pvcName := volumeIDToPVC[common.CanonicalVolumeID(req.VolumeID)]
+		if err, failed := annotationErrs[pvcName]; failed {
+			log.Errorf("Not attaching volume %s of PVC %s to VM %s, as its used-by annotation could not be "+
+				"written. Err: %v", req.VolumeID, pvcName, instance.Spec.InstanceUUID, err)
+			markAttachFailed(ctx, instance, pvcName, req.VolumeID, err)
+			annotationErr = errors.Join(annotationErr, err)
+			continue
+		}
+		annotated = append(annotated, req)
+	}
+	return annotated, annotationErr
+}
+
+// markVolumesWithoutAttachResult sets an AttachFailed status entry for each requested volume that CNS
+// returned no result for, for example because the whole batch call failed, and returns an error for
+// them (nil if every volume got a result).
+//
+// The PVC of such a volume already has this VM's used-by annotation, as it is written before the
+// attach. Without a status entry, nothing would remove the annotation if the volume then left the
+// spec. With the entry, the next reconcile sorts it out: a volume still in spec is attached again,
+// and a volume removed from spec is detached (if its disk did get attached) or its stale entry is
+// removed, and either path removes the annotation.
+//
+// An entry that is already Attached is never overwritten.
+func markVolumesWithoutAttachResult(ctx context.Context, instance *v1alpha1.CnsNodeVMBatchAttachment,
+	batchAttachRequest []volumes.BatchAttachRequest, gotResult map[string]bool,
+	volumeIDToPVC map[string]string, pvcToVolumeName map[string]string, attachErr error) error {
+	log := logger.GetLogger(ctx)
+
+	var noResultErr error
+	for _, req := range batchAttachRequest {
+		canonicalID := common.CanonicalVolumeID(req.VolumeID)
+		if gotResult[canonicalID] {
+			continue
+		}
+		pvcName := volumeIDToPVC[canonicalID]
+		if isPvcAttachedInStatus(instance, pvcName) {
+			log.Infof("No attach result for volume %s of PVC %s, which is Attached in status. "+
+				"Keeping its entry.", req.VolumeID, pvcName)
+			continue
+		}
+		err := fmt.Errorf("no attach result for volume %s of PVC %s from CNS batch attach", req.VolumeID, pvcName)
+		if attachErr != nil {
+			err = fmt.Errorf("%w: %w", err, attachErr)
+		}
+		log.Errorf("Marking volume %s of PVC %s as AttachFailed for VM %s. Err: %v", req.VolumeID, pvcName,
+			instance.Spec.InstanceUUID, err)
+		updateInstanceVolumeStatus(ctx, instance, pvcToVolumeName[pvcName], pvcName, req.VolumeID, "", err,
+			v1alpha1.ConditionAttached, v1alpha1.ReasonAttachFailed)
+		noResultErr = errors.Join(noResultErr, err)
+	}
+	return noResultErr
+}
+
+// addUsedByAnnotationsBeforeAttach writes this VM's used-by annotation on the PVC of each volume in
+// batchAttachRequest (see addUsedByAnnotationBeforeAttach). It returns the PVCs whose annotation could
+// not be written (PVC -> error).
+//
+// PVCs are processed concurrently (up to maxConcurrentPVCFinalizers at a time), as each PVC holds its
+// own lock and the API calls are independent.
+func (r *Reconciler) addUsedByAnnotationsBeforeAttach(ctx context.Context, k8sClient kubernetes.Interface,
+	instance *v1alpha1.CnsNodeVMBatchAttachment, batchAttachRequest []volumes.BatchAttachRequest,
+	volumeIDToPVC map[string]string) map[string]error {
+	type annotationResult struct {
+		pvcName string
+		err     error
+	}
+	results := make(chan annotationResult, len(batchAttachRequest))
+	sem := make(chan struct{}, maxConcurrentPVCFinalizers)
+	var wg sync.WaitGroup
+	for _, req := range batchAttachRequest {
+		pvcName := volumeIDToPVC[common.CanonicalVolumeID(req.VolumeID)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results <- annotationResult{pvcName, addUsedByAnnotationBeforeAttachFn(ctx, k8sClient, pvcName,
+				instance.Namespace, instance.Spec.InstanceUUID)}
+		}()
+	}
+	go func() { wg.Wait(); close(results) }()
+
+	failed := make(map[string]error)
+	for res := range results {
+		if res.err != nil {
+			failed[res.pvcName] = res.err
+		}
+	}
+	return failed
 }
 
 // recordEvent records the event, sets the backOffDuration for the instance

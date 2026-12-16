@@ -39,6 +39,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	cnsopv1 "sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmattachment/v1alpha1"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/apis/cnsoperator/cnsnodevmbatchattachment/v1alpha1"
+	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/attachintent"
 	"sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/crypto"
 	volumes "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/volume"
 	cnsvsphere "sigs.k8s.io/vsphere-csi-driver/v3/pkg/common/cns-lib/vsphere"
@@ -60,6 +61,10 @@ var (
 	// removePvcFinalizerFn is a package-level function variable so tests can
 	// inject a fake implementation without architecture-specific monkey patching.
 	removePvcFinalizerFn = removePvcFinalizer
+
+	// addUsedByAnnotationBeforeAttachFn is a variable so tests can fake the annotation written on a
+	// PVC before its disk is attached.
+	addUsedByAnnotationBeforeAttachFn = addUsedByAnnotationBeforeAttach
 
 	// listAttachedFcdsForVMFn is a variable so tests can fake the disks attached to a VM without
 	// a vCenter.
@@ -1555,6 +1560,58 @@ func pvcHasUsedByAnnotaion(ctx context.Context, pvc *v1.PersistentVolumeClaim) b
 	return false
 }
 
+// usedByAnnotationPatch returns the annotation change that a PVC needs before its disk is attached to
+// the VM whose used-by annotation key is key. The key is added with an empty value when it is missing.
+// A key that is already present is left as it is, whatever its value, so that a value written by
+// another writer (for example a disk mode) is never overwritten. An empty patch means the PVC needs
+// no change.
+func usedByAnnotationPatch(pvc *v1.PersistentVolumeClaim, key string) k8s.PVCAnnotationPatch {
+	if _, ok := pvc.Annotations[key]; ok {
+		return k8s.PVCAnnotationPatch{}
+	}
+	return k8s.PVCAnnotationPatch{Set: map[string]string{key: ""}}
+}
+
+// addUsedByAnnotationBeforeAttach records on the PVC, before its disk is attached, that the VM with
+// vmInstanceUUID uses it. It must succeed before the disk is attached, so that the PVC never has its
+// disk attached to the VM without this VM's used-by annotation, even if CSI stops right after the
+// attach.
+//
+// It holds the PVC lock, reads the PVC from the API server and patches it conditionally on the
+// resourceVersion it read, retrying on a conflict. It is idempotent: a PVC that already has the key
+// is not written.
+func addUsedByAnnotationBeforeAttach(ctx context.Context, k8sClient kubernetes.Interface,
+	pvcName string, namespace string, vmInstanceUUID string) error {
+	log := logger.GetLogger(ctx)
+
+	key, err := attachintent.UsedByVMKey(vmInstanceUUID)
+	if err != nil {
+		return fmt.Errorf("failed to build the used-by annotation key for VM %s: %w", vmInstanceUUID, err)
+	}
+
+	defer pvclock.LockPVC(ctx, namespace, pvcName)()
+
+	log.Infof("Adding annotation %s on PVC %s/%s before attaching its disk to VM %s",
+		key, namespace, pvcName, vmInstanceUUID)
+	_, err = k8s.ConditionallyPatchPVCAnnotations(ctx, k8sClient, namespace, pvcName,
+		func(ctx context.Context, pvc *v1.PersistentVolumeClaim) (k8s.PVCAnnotationPatch, error) {
+			patch := usedByAnnotationPatch(pvc, key)
+			if patch.IsEmpty() {
+				log.Infof("PVC %s/%s already has annotation %s with value %q. Not changing it.",
+					namespace, pvcName, key, pvc.Annotations[key])
+			}
+			return patch, nil
+		})
+	if err != nil {
+		log.Errorf("failed to add annotation %s on PVC %s/%s before attach. Err: %s",
+			key, namespace, pvcName, err)
+		return fmt.Errorf("failed to add annotation %s on PVC %s/%s before attaching its disk: %w",
+			key, namespace, pvcName, err)
+	}
+	log.Infof("PVC %s/%s has annotation %s for VM %s", namespace, pvcName, key, vmInstanceUUID)
+	return nil
+}
+
 // addPvcFinalizer adds the given VM as an annotation for the given PVC and
 // adds CNS finalizer to the PVC.
 func addPvcFinalizer(ctx context.Context, client client.Client,
@@ -1600,6 +1657,35 @@ func addPvcFinalizer(ctx context.Context, client client.Client,
 	return k8s.PatchFinalizers(ctx, client, pvc,
 		append(pvc.Finalizers, cnsoperatortypes.CNSPvcFinalizer))
 
+}
+
+// addPvcFinalizerAfterAttach adds the CNS PVC protection finalizer to the PVC after its disk was
+// attached, when the VM's used-by annotation was already written before the attach (see
+// addUsedByAnnotationBeforeAttach). Unlike addPvcFinalizer, it does not write the annotation, so a
+// value already on the PVC is not overwritten. The PVC is read from the API server, because the
+// informer cache may be out of date.
+func addPvcFinalizerAfterAttach(ctx context.Context, client client.Client,
+	k8sClient kubernetes.Interface, pvcName string, namespace string) error {
+	log := logger.GetLogger(ctx)
+
+	// Acquire lock on PVC
+	defer pvclock.LockPVC(ctx, namespace, pvcName)()
+
+	pvc, err := k8sClient.CoreV1().PersistentVolumeClaims(namespace).Get(ctx, pvcName, metav1.GetOptions{})
+	if err != nil {
+		log.Errorf("failed to get PVC %s in namespace %s. Err: %s", pvcName, namespace, err)
+		return err
+	}
+
+	// If finalizer already exists, there is nothing to be done.
+	if controllerutil.ContainsFinalizer(pvc, cnsoperatortypes.CNSPvcFinalizer) {
+		log.Infof("Finalizer %s already present on PVC %s", cnsoperatortypes.CNSPvcFinalizer, pvcName)
+		return nil
+	}
+
+	log.Infof("Adding finalizer %s on PVC %s/%s", cnsoperatortypes.CNSPvcFinalizer, namespace, pvcName)
+	return k8s.PatchFinalizers(ctx, client, pvc,
+		append(pvc.Finalizers, cnsoperatortypes.CNSPvcFinalizer))
 }
 
 // removePvcFinalizer removes the given VM from the PVC's used by annotations
